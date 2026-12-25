@@ -1,0 +1,31 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- IDE ----
+.idea/
+.vscode/
+
+# ---- 运行产物 ----
+logs/
+tmp_trainer/
+*.log
+_*.log
+
+# ---- 模型权重（10 GB，绝不能进仓库，从 HuggingFace 自行下载）----
+rag_qa/models/
+
+# ---- 前端构建与依赖 ----
+audit_agent/web/node_modules/
+audit_agent/web/dist/
+
+# ---- 密钥 ----
+.env
+.streamlit/secrets.toml
+
+# ---- 系统 ----
+.DS_Store
+Thumbs.db

@@ -1,0 +1,37 @@
+flowchart TD
+    U[用户提问] --> FE[前端页面 index.html]
+    FE --> WS[WebSocket /api/stream]
+
+    WS --> G{{check_greeting<br/>问候语检测}}
+    G -- 命中 --> GREET[直接返回问候语]
+    GREET --> END([结束])
+    G -- 未命中 --> CLS[BERT 意图分类<br/>bert-company-query-classifier]
+
+    CLS -- 通用知识 --> LLM_DIRECT[直接调用 DeepSeek]
+    LLM_DIRECT --> STREAM
+
+    CLS -- 专业咨询 --> FAQ[FAQ 检索<br/>jieba + BM25 + Softmax]
+    FAQ --> TH{{相似度 >= 0.85?}}
+    TH -- 命中 --> FAQ_ANSWER[返回标准答案<br/>约 0.04s]
+    FAQ_ANSWER --> END
+    TH -- 未命中 --> SEL
+
+    subgraph RAG[检索增强层]
+        SEL[StrategySelector 策略路由] --> S1[直接检索]
+        SEL --> S2[回溯改写]
+        SEL --> S3[子查询拆解]
+        SEL --> S4[HyDE 假设文档]
+        S1 & S2 & S3 & S4 --> EMB[BGE-M3 向量化<br/>dense + sparse]
+        EMB --> MIL[Milvus hybrid_search<br/>WeightedRanker 1.0, 0.7]
+        MIL --> RERANK[BGE-Reranker 精排]
+        RERANK --> PARENT[父子块回填<br/>300 字子块 / 1200 字父块]
+    end
+
+    PARENT --> PROMPT[拼装 Prompt<br/>检索结果 + 最近 5 轮对话历史]
+    PROMPT --> LLM[DeepSeek 流式生成]
+    LLM --> STREAM[逐 token 流式返回前端]
+
+    STREAM --> MYSQL[写入 MySQL<br/>company_conversations]
+    STREAM --> REDIS[写入 Redis 缓存<br/>TTL 180s]
+    MYSQL --> END
+    REDIS --> END

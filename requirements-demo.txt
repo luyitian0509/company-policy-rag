@@ -1,0 +1,6 @@
+# Streamlit 演示切片的最小依赖（不含 Milvus / BGE / torch，无需模型服务）
+# 安装：pip install -r requirements-demo.txt
+# 运行：streamlit run audit_agent/streamlit_app.py
+streamlit>=1.30
+langgraph>=1.0.9
+langchain-core>=1.2.16
