@@ -477,6 +477,7 @@ CompanyPolicyRAG/
 │   ├── edu_document_loaders/    # 自研加载器（PDF/Word/PPT/图片，含 OCR）
 │   ├── edu_text_spliter/        # 中文递归切分 + Markdown 标题切分
 │   ├── rag_assessment/          # RAGAS 离线评估
+│   │   └── policy_eval/         #   制度数据评测集、分数、可复现脚本
 │   └── data/company_docs/       # 4 份制度 Markdown
 │
 ├── audit_agent/                 # 系统二：审核平台（9 个模块，约 2200 行）
@@ -630,6 +631,18 @@ python -m mcp_agent.mcp_server --transport streamable-http  # http://127.0.0.1:8
 
 - 三级分流跑通：FAQ 命中 3–40 ms（Redis 约 3 ms，BM25 + MySQL 回查约 38 ms），完整 RAG 链路秒级，逐 token 流式输出降低首字等待
 - 覆盖 4 份制度文档与 65 条 FAQ，支持多轮对话与制度范围过滤
+- RAGAS 离线评估（30 条自建集，指标与答案均在 `rag_qa/rag_assessment/policy_eval/`）：
+
+| 指标 | 分数 | 说明 |
+|---|---|---|
+| faithfulness | 0.819 | 生成答案对检索上下文的忠实度 |
+| answer_relevancy | 0.861 | 答案与问题的相关度 |
+| llm_context_precision_with_reference | 0.914 | 检索精度，对照标准答案判定 |
+| context_recall | 0.967 | 检索召回，覆盖标准答案所需信息 |
+
+评测条件写清楚，避免误读：4 份制度切出 56 个子块、13 个父块；稠密与稀疏各取 top-6，`WeightedRanker(1.0, 0.7)` 融合后父块去重，再用 `bge-reranker-large` 精排取 top-3 作为上下文；裁判模型 `deepseek-chat`，`answer_relevancy` 的嵌入用本地 `bge-m3`。
+
+分数不是满分，两处失败值得看：`at-07 全勤奖励多少` 这条，正确父块被挤出 top-3，模型如实回答「信息不足」，三项判 0 计入均值——这是召回问题，不是幻觉；另有 3 条 faithfulness 偏低，原因都是把相邻父块的内容拼进了答案，属于过度补全。要复现评测，见同目录 `ingest.py`、`build_eval.py`、`score_ragas.py`，路径按脚本自身位置推导，无需改配置。
 
 **系统二（审核）**
 

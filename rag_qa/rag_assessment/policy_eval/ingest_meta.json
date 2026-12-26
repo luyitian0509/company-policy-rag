@@ -1,0 +1,17 @@
+{
+  "collection": "policy_rag",
+  "db_path": "C:\\Users\\Administrator\\Documents\\Trae-CN\\temp_20261226_02\\_ragas_run\\milvus_lite.db",
+  "child_chunks": 56,
+  "parent_chunks": 13,
+  "dense_dim": 1024,
+  "parent_chunk_size": 1200,
+  "child_chunk_size": 300,
+  "chunk_overlap": 50,
+  "per_source": {
+    "attendance": 12,
+    "expense": 13,
+    "handbook": 17,
+    "it_spec": 14
+  },
+  "elapsed_sec": 41.3
+}
