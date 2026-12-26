@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, datetime
 from typing import Any, Callable
@@ -189,11 +190,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "kind": "read",
         "title": "审核单据 / 文本合规风险",
         "description": (
-            "对一段报销、请假等单据文本做轻量合规审核：抽取金额、城市、日期等要素，逐条比对公司制度，"
-            "输出风险分（0-100）、风险等级、命中规则清单与结论。\n"
+            "对一段报销、考勤或 IT 操作描述做合规审核，与合规审核平台共用同一套 19 条规则引擎："
+            "抽取要素后逐条比对制度，输出风险分（0-100）、风险等级、处理决定与命中规则清单。\n"
             "适用场景：用户贴一段报销说明问「这单有问题吗」「能报吗」「帮我看看超标没」；或在提交申请前做提交前自检。\n"
-            "scene 取值：expense（报销，默认，检查住宿/餐补标准、报销时限 30 天、发票、事由、审批权限、"
-            "虚假报销关键词）、leave（请假，检查天数、病假证明、审批层级）、general（通用敏感词检查）。\n"
+            "scene 取值：expense（费用报销，默认，查住宿与餐补标准、30 天报销时限、发票、事由、审批权限、"
+            "不予报销情形，共 9 条规则）、attendance（考勤，查迟到、忘打卡、请假与加班合规，共 6 条规则）、"
+            "it_spec（IT 与信息安全，查密码有效期、软件安装、外接存储与生产操作，共 4 条规则）。"
+            "旧写法 leave 等同 attendance，general 等同 it_spec。\n"
+            "文本可以是标准单据格式，也可以是一句话描述，工具会自动抽取金额、城市、日期、发票等要素。\n"
             "本工具只审核文本、不读库不写库，属于只读诊断；审核通过也不代表已提交，需要提交时另调 submit_request。"
         ),
         "params": [
@@ -463,7 +467,11 @@ def list_requests(employee_id: str, status: str = "all") -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 工具 7：轻量审核（自实现，不依赖 audit_agent）
+# 工具 7：单据审核
+#
+# 规则只有一份实现：这里直接调度 audit_agent 的规则引擎。parse_document、judge_dimension、
+# assess_and_decide 就是审核图的节点函数，本身不依赖 langgraph，也不依赖 Milvus 与模型。
+# 导入失败时静默降级到下面的 _audit_lightweight，保证本子系统在轻依赖环境里仍能跑。
 # --------------------------------------------------------------------------- #
 _AMOUNT_RE = re.compile(r"(?:[¥￥]\s*)?(\d+(?:\.\d{1,2})?)\s*(?:元|块|rmb)", re.IGNORECASE)
 _PER_NIGHT_RE = re.compile(r"(\d+(?:\.\d{1,2})?)\s*元?\s*(?:/|每|一)\s*(?:晚|夜|间夜)")
@@ -500,7 +508,207 @@ def _city_in(text: str) -> str:
     return ""
 
 
+# 场景别名：对外保留 leave / general 的老写法，内部统一成 audit_agent 的场景键
+_SCENE_ALIAS = {
+    "expense": "expense",
+    "leave": "attendance",
+    "attendance": "attendance",
+    "general": "it_spec",
+    "it": "it_spec",
+    "it_spec": "it_spec",
+}
+_LEGACY_SCENE = {"expense": "expense", "attendance": "leave", "it_spec": "general"}
+
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+_FALLBACK_LABELS = {
+    "severity": {"high": "高", "medium": "中", "low": "低"},
+    "decision": {"reject": "建议驳回", "manual_review": "转人工复核", "pass": "自动通过"},
+}
+
+
+def _to_standard_document(text: str, scene_key: str) -> str:
+    """自由文本 → audit_agent 期望的「字段: 值」结构。
+
+    只做要素抽取，不做任何判定；已经带字段名的单据原样透传。
+    """
+    if len(re.findall(r"^[^\n:：]{1,8}[:：].+$", text, re.MULTILINE)) >= 2:
+        return text
+
+    lines: list[str] = []
+    dates = _dates(text)
+    city = _city_in(text)
+
+    if scene_key == "expense":
+        rate_match = re.search(r"(\d+(?:\.\d+)?)\s*元\s*(?:/|每|一)?\s*[晚夜]", text)
+        nights_match = re.search(r"(\d+)\s*[晚夜]", text)
+        nights_cn = re.search(r"([一二两三四五六七八九十])\s*[晚夜]", text)
+        nights = (
+            int(nights_match.group(1)) if nights_match
+            else _CN_DIGITS.get(nights_cn.group(1)) if nights_cn
+            else None
+        )
+        rate = float(rate_match.group(1)) if rate_match else None
+        amounts = _amounts(text)
+        amount = max(amounts) if amounts else None
+        if amount is None and rate and nights:
+            amount = rate * nights
+        if amount is not None:
+            lines.append(f"金额: {amount:g}")
+        if rate is not None:
+            lines.append(f"住宿单价: {rate:g}")
+            lines.append("费用类型: 差旅费")
+        elif "住宿" in text or "差旅" in text or "出差" in text:
+            lines.append("费用类型: 差旅费")
+        elif "招待" in text:
+            lines.append("费用类型: 业务招待费")
+        if nights:
+            lines.append(f"住宿晚数: {nights}")
+        if city:
+            lines.append(f"出差城市: {city}")
+        if dates:
+            if "提交" in text and len(dates) == 1:
+                lines.append(f"提交日期: {dates[0].isoformat()}")
+            else:
+                lines.append(f"费用发生日期: {min(dates).isoformat()}")
+                if len(dates) >= 2:
+                    lines.append(f"提交日期: {max(dates).isoformat()}")
+        if "无发票" in text or "未提供发票" in text:
+            lines.append("发票类型: 无发票")
+        elif "发票" in text:
+            lines.append("发票类型: 已提供发票")
+        subject = re.search(r"(客户拜访|客户|会议|培训|出差|项目|采购|招待)", text)
+        if subject:
+            lines.append(f"费用明细: {subject.group(1)}相关费用")
+    else:
+        number_rules = (
+            ("迟到", "迟到累计分钟"), ("忘打卡", "忘打卡次数"),
+            ("请假", "请假天数"), ("加班", "月加班小时"),
+            ("密码", "密码已使用天数"),
+        )
+        for keyword, field in number_rules:
+            if keyword not in text:
+                continue
+            num = re.search(rf"{keyword}[^\d]{{0,6}}(\d+(?:\.\d+)?)", text)
+            if num:
+                lines.append(f"{field}: {num.group(1)}")
+        bad_flag = any(word in text for word in ("未认证", "非授权", "破解", "未审批", "私自", "未报备"))
+        if "软件" in text:
+            lines.append(f"安装软件: {'未认证软件' if bad_flag else '已认证软件'}")
+        if "外接" in text or "U 盘" in text or "U盘" in text:
+            lines.append(f"外接存储: {'未认证设备' if bad_flag else '已认证设备'}")
+        if "生产" in text:
+            lines.append(f"生产环境操作: {'是' if '操作' in text or '变更' in text else '否'}")
+            lines.append(f"生产变更审批: {'未审批' if bad_flag or '审批' not in text else '已审批'}")
+        if dates:
+            lines.append(f"月份: {min(dates).strftime('%Y-%m')}")
+        lines.append(f"事由: {text[:80]}")
+
+    return "\n".join(lines) if lines else text
+
+
+def _audit_via_engine(text: str, scene_key: str) -> dict[str, Any]:
+    """调度 audit_agent 的规则引擎，跑完解析 → 逐维度判定 → 裁决三个节点。"""
+    os.environ.setdefault("AUDIT_LLM", "0")
+    os.environ.setdefault("AUDIT_VECTOR", "0")
+
+    from audit_agent.nodes import assess_and_decide, judge_dimension, parse_document
+    from audit_agent.rules import get_scene_spec
+
+    try:
+        from audit_agent.rules import DECISION_LABELS, SEVERITY_LABELS
+    except ImportError:  # 兼容旧版本命名
+        DECISION_LABELS = _FALLBACK_LABELS["decision"]
+        SEVERITY_LABELS = _FALLBACK_LABELS["severity"]
+
+    spec = get_scene_spec(scene_key)
+    state: dict[str, Any] = {
+        "scene": scene_key,
+        "scene_label": spec.label,
+        "document_text": _to_standard_document(text, scene_key),
+        "relevant_clauses": [],
+        "violations": [],
+        "dimension_results": [],
+        "trace": [],
+    }
+    state.update(parse_document(state))
+
+    violations: list[dict[str, Any]] = []
+    dimension_results: list[dict[str, Any]] = []
+    for dimension in spec.dimensions:
+        state["active_dimension"] = dimension
+        outcome = judge_dimension(state)
+        violations.extend(outcome.get("violations") or [])
+        dimension_results.extend(outcome.get("dimension_results") or [])
+
+    state["violations"] = violations
+    state["dimension_results"] = dimension_results
+    state.update(assess_and_decide(state))
+
+    score = int(state.get("risk_score") or 0)
+    level = state.get("risk_level") or "low"
+    decision = state.get("decision") or "manual_review"
+    issues = [
+        {
+            "rule_id": item.get("rule_id"),
+            "dimension": item.get("dimension"),
+            "rule": item.get("title"),
+            "level": SEVERITY_LABELS.get(item.get("severity"), item.get("severity")),
+            "detail": item.get("detail"),
+            "basis": item.get("basis"),
+            "suggest": item.get("suggest"),
+        }
+        for item in violations
+    ]
+    top = issues[0]["rule"] if issues else "未发现明显问题"
+    summary = (
+        f"审核完成：命中 {len(issues)} 项违规，风险分 {score}/100（{SEVERITY_LABELS.get(level, level)}风险），"
+        f"决定为{DECISION_LABELS.get(decision, decision)}。主要问题：{top}"
+    )
+    data = {
+        "scene": scene_key,
+        "scene_label": spec.label,
+        "engine": "audit_agent",
+        "risk_score": score,
+        "risk_level": SEVERITY_LABELS.get(level, level),
+        "decision": decision,
+        "decision_label": DECISION_LABELS.get(decision, decision),
+        "conclusion": state.get("review_request", {}).get("summary", ""),
+        "issues": issues,
+        "dimension_results": dimension_results,
+        "extracted": state.get("document_fields", {}),
+        "parse_confidence": state.get("parse_confidence"),
+        "missing_fields": state.get("missing_fields", []),
+        "rules_total": len(spec.rules),
+        "rules_hit": len(issues),
+    }
+    return {"summary": summary, "data": data}
+
+
 def audit_document(text: str, scene: str = "expense") -> dict[str, Any]:
+    text = (text or "").strip()
+    raw_scene = (scene or "expense").strip().lower()
+    if not text:
+        raise ToolError("invalid_argument", "text 不能为空", "请把报销单/请假说明的内容贴进来，例如「住宿 620 元一晚，杭州」")
+    scene_key = _SCENE_ALIAS.get(raw_scene)
+    if not scene_key:
+        raise ToolError(
+            "invalid_argument",
+            f"不支持的 scene：{raw_scene}",
+            "scene 只支持 expense / attendance / it_spec，旧写法 leave 与 general 也可以",
+        )
+
+    try:
+        return _audit_via_engine(text, scene_key)
+    except Exception as exc:  # 引擎不可用时降级，接口不报错
+        result = _audit_lightweight(text, _LEGACY_SCENE[scene_key])
+        result["data"]["engine"] = "lightweight"
+        result["data"]["engine_note"] = f"audit_agent 规则引擎不可用，已降级为轻量规则：{exc}"
+        result["summary"] = "（降级模式）" + result["summary"]
+        return result
+
+
+def _audit_lightweight(text: str, scene: str = "expense") -> dict[str, Any]:
     text = (text or "").strip()
     scene = (scene or "expense").strip().lower()
     if not text:
