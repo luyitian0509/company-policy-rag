@@ -1,0 +1,7 @@
+# MCP 工具调度 Agent 子系统依赖（Python 3.11）
+# 安装：pip install -r mcp_agent/requirements-mcp.txt
+# 说明：mcp 锁定 1.x（1.30.0），2.x 已把 FastMCP 改名为 MCPServer，API 不兼容
+mcp[cli]==1.30.0
+fastapi==0.168.5
+uvicorn[standard]==0.58.0
+httpx==0.29.0

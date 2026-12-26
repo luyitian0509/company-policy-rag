@@ -1,6 +1,6 @@
-# CompanyPolicyRAG · 企业制度智能问答 + 合规审核
+# CompanyPolicyRAG · 企业制度智能问答 + 合规审核 + MCP 工具调度
 
-同一个代码库里装了两套能力，共用一套 RAG 底座：
+同一个代码库里装了三个子系统，共用一套 RAG 底座：
 
 | | 系统一：企业制度智能问答 | 系统二：合规审核多 Agent 平台 |
 |---|---|---|
@@ -11,6 +11,8 @@
 | 依赖 | Milvus + MySQL + Redis + BGE + LLM | 可零依赖运行（纯规则 + 本地条款检索） |
 
 问答解决「制度写了什么」，审核解决「这张单子合不合规」。后者是在前者之上长出来的，但两者对确定性的要求完全不同——这也是第二套系统存在的理由。
+
+第三个子系统 `mcp_agent/` 不重复造能力：它把前两个系统的能力封装成 9 个 MCP 工具，交给模型按需调度。「帮我请下周三的年假」这种既要查制度、又要查余额、还要落单的混合需求，固定流程图接不住。
 
 ## 演示视频
 
@@ -276,7 +278,168 @@ Send("judge_dimension", {
 
 ---
 
-# 三、目录结构
+# 三、MCP 工具调度 Agent
+
+前两个系统各有一条固定链路：问题进来走检索，单据进来走审核图。链路本身没问题，问题是它只覆盖「查」和「判」。
+
+## 3.1 它解决什么问题
+
+「帮我请下周三的年假」一句话里有三件事：请假制度怎么算、这个人还剩几天年假、申请单怎么落库。用流程图表达这种组合，要么把所有分支连成一张没人维护的网，要么漏连一条就出错。
+
+这一层换的做法是：把前两个系统的能力封装成 9 个工具，交给模型按需调用。制度检索、FAQ 匹配、员工档案、假期余额、差旅标准、单据审核在系统一、二里都已经存在，这里不重写业务逻辑，只换调用方式。
+
+说清楚：这不是第三个 demo。前两个系统产出的价值是「有确定答案」，这一层产出的价值是「把确定答案串成一次办事流程」。工具没变，新的是调度。
+
+## 3.2 架构
+
+```mermaid
+flowchart TD
+    FE[React 控制台<br/>Vite :5174] --SSE--> API[FastAPI 网关 :8018]
+    API --> P[Planner<br/>多轮 function calling 循环]
+    P --> R[ToolRunner<br/>读写分流]
+    R --写操作--> A[approval_required<br/>挂起等 POST /api/approve]
+    A --确认放行--> R
+    R -- "MCP_TRANSPORT" --> E{执行层}
+    E -- "inproc" --> T[9 个工具<br/>tools.call_tool]
+    E -- "stdio / http" --> C[MCP Client<br/>ClientSession 长期会话]
+    C --> S[MCP Server :8019<br/>stdio 子进程 / streamable-http]
+    S --> T
+    T --> DB[(SQLite data/hr.db<br/>员工 / 余额 / 申请单 / 差旅标准)]
+    T --> K[4 份制度 + 65 条 FAQ<br/>只读引用]
+
+    X[外部 MCP 客户端] -- "stdio / streamable-http" --> S
+```
+
+- **两条 planner 路径**。有 `DEEPSEEK_API_KEY` 走 `LLMPlanner`：DeepSeek function calling，最多 6 轮，同一轮返回的多个工具用 `asyncio.gather` 并发执行；没有 key 走 `OfflinePlanner`：关键词规则直接排出工具序列。LLM 抛异常时也降级到离线 planner，前端会先收到一条 `error` 说明原因，不会白屏。
+- **写操作先挂起**。`submit_request` / `cancel_request` 在执行前发 `approval_required` 事件，然后 `await` 一个 `asyncio.Event`，最长等 300 秒。用户点了同意才真正落库；超时或拒绝都返回结构化的 `tool_result`，模型读得到失败原因。
+- **三条传输，一份工具注册表**。`MCP_TRANSPORT` 决定工具调用走哪条链路：`inproc`（默认，进程内直调 `tools.call_tool`）、`stdio`（`stdio_client` 起 `python -m mcp_agent.mcp_server` 子进程）、`http`（连 `127.0.0.1:8019/mcp`）。后两条走真实 MCP 协议，`ClientSession` 建一条长期会话复用连接，不是每次调用起一个进程。三条路径共用同一份 `tools.TOOL_SPECS` 与 `tools.call_tool`，`mcp_server.py` 只是把同一批函数再包一层协议——换传输不改工具实现，MCP 侧、`/api/tools`、function calling 三处描述也不会漂移。
+- **MCP 挂了就降级**。建连或调用抛异常时执行层切到 `inproc`，把原因塞进一条 `status` 事件推给前端，请求本身照常返回，不会 500。降级只发生一次，之后的调用都走进程内。
+- **SSE 带心跳**。planner 在独立 task 里跑，主协程每 15 秒补一条 `: ping` 注释行，等人工确认的那几分钟里连接不会被代理判成空闲。
+
+## 3.3 9 个工具
+
+| 工具 | 类型 | 参数 | 作用 |
+|---|---|---|---|
+| `search_policy` | 读 | query, top_k | 4 份制度里检索条款，返回条款号与原文片段 |
+| `search_faq` | 读 | query, top_k | 65 条 FAQ 模糊匹配，给标准答案 |
+| `get_employee` | 读 | keyword | 按工号或姓名查档案 |
+| `get_leave_balance` | 读 | employee_id | 年假、病假、调休余额 |
+| `query_expense_limit` | 读 | city_tier, category | 城市分档的住宿、餐补、交通、招待上限 |
+| `list_requests` | 读 | employee_id, status | 列申请单及状态 |
+| `audit_document` | 读 | text, scene | 轻量单据审核，出风险分与命中规则 |
+| `submit_request` | **写** | employee_id, request_type, payload | 提交申请单 |
+| `cancel_request` | **写** | request_id | 撤销申请单 |
+
+返回结构统一：`summary` 是给模型看的一句话结论，`data` 是给前端渲染的明细。失败不抛栈，抛 `ToolError(code, message, hint)`，由 planner 转成 `{"ok": false, "error", "message", "hint"}` 回填——`hint` 是写给模型看的纠正建议，例如「先用 get_employee 查到工号」。
+
+另外暴露 4 个 MCP resource，返回制度全文，供客户端按需读取而不是一次塞进 prompt：
+
+| URI | 内容 |
+|---|---|
+| `policy://handbook` | 员工手册 V3.2 全文 |
+| `policy://expense` | 费用报销管理制度 V2.8 全文 |
+| `policy://attendance` | 考勤管理制度全文 |
+| `policy://it` | IT 与信息安全规范全文 |
+
+## 3.4 关键设计取舍
+
+### 工具描述里写「不适用」和「该用哪个代替」
+
+function calling 的准确率基本等于描述边界的清晰度。所以每个工具的 `description` 都写三段：适用场景、不适用场景、返回什么。
+
+`get_employee` 里写着「同名员工返回结果可能不唯一；查不到时不要臆造工号，应如实告知并请用户提供工号」。`submit_request` 里写着「执行前系统会弹出人工确认……因此调用本工具时不要反复重试」——这不是客气话，是模型一旦以为调用失败就会连点三次，产生三张单。
+
+这类描述写代码时想不出来，是做出来跑起来之后一条条攒的。
+
+### 写操作必须人工确认，而不是靠 prompt 约束
+
+prompt 里写「提交前请确认」只能降低概率，挡不住必然发生的那一次。所以确认做在业务层：`ToolRunner.call` 执行前判断 `name in config.WRITE_TOOLS`，命中就发 `approval_required` 并挂起，由 `POST /api/approve` 唤醒。
+
+页面上展示的是 `tools.preview_write` 生成的中文预览——「将提交：张三（E1001） 年假申请（2026-12-30 至 2026-12-30，共 1 天）；年假余额 5 → 4 天」——人看到的是业务结果，不是一堆 JSON 参数。
+
+### 双 Planner：LLM 与离线规则并存
+
+只做 LLM 路径的问题是：任何人 clone 下来都得先申请一个 key 才能看到效果，演示就依赖别人给 key。
+
+所以 `OfflinePlanner` 是一等公民，不是兜底脚本：它把消息归到 10 类意图（请假、撤销、审核、差旅标准、余额、申请单、制度、FAQ、档案、出差）加一路兜底，每类排一条固定的工具序列，再拼一段自然语言结论。`/api/health` 返回 `planner` 字段标注当前模式，前端顶栏显示 `LLM` 或 `离线`，用户知道自己看的是哪条路径。
+
+### 工具间依赖写进描述，不写进 prompt
+
+「请假要先查档案、再查余额、再提交」这条规则如果只写在 system prompt 里，离线路径就享受不到——离线路径根本不读 prompt。
+
+所以依赖写在工具自己的「调用前建议」里：请假链路 `get_employee → get_leave_balance → submit_request`，报销链路 `audit_document → query_expense_limit → submit_request`。离线 planner 的 handler 按同样顺序写，LLM 读描述也能推出同样顺序，两条路径的轨迹一致，对照才有意义。
+
+### 工具默认进程内直调，MCP 作为可切换的传输层
+
+进程内直调没有序列化、没有协议往返，出错时栈直接指到业务代码，调试成本最低。所以 `inproc` 是默认值，也是降级目标。
+
+但 MCP 的价值不在「这条链路少走了几步」——它在于让外部客户端复用同一批工具：Claude Desktop 或别的 Agent 挂上 `mcp_server.py`，就能查制度、查余额、提交单据，不用再写一遍 HTTP 适配。所以两条路共用 `tools.TOOL_SPECS` 和 `tools.call_tool`：`mcp_server.py` 是薄封装，`mcp_client.py` 把 `CallToolResult` 转回 `{ok, summary, data}`，上层 planner 完全不区分结果是从哪条链路回来的。
+
+代价是实测出来的（单次工具执行，不含 LLM 推理）：
+
+| 传输 | 单次耗时 | 说明 |
+|---|---|---|
+| `inproc` | 17–19 ms | 直调，无编解码 |
+| `stdio` | 12–26 ms | 首次建连约 6 s，之后复用 |
+| `http` | 79 ms | 多一跳本机 HTTP |
+
+`stdio` 的稳态耗时和 `inproc` 差不多，说明瓶颈不在协议本身；多花的是一次进程拉起和一层 JSON 编解码。默认 `inproc`、需要验证协议时才切 `stdio` / `http`，就是这个取舍的具体形状。
+
+### 用 SQLite 而不是复用 MySQL / Milvus
+
+这一层要验证的是「工具调度」，不是「检索质量」。挂上 Milvus 和 MySQL，验证成本从分钟级变成小时级，收益是零。
+
+所以 `mcp_agent/data/hr.db` 一个文件装下全部业务数据：员工 8 条、假期余额 8 条、申请单 5 条、差旅标准 12 条，加上从制度 Markdown 切出来的条款块和 65 条 FAQ。`pip install -r mcp_agent/requirements-mcp.txt` 之后一条命令就能起，外部依赖为零，错误面也小。
+
+## 3.5 接口与事件流
+
+`python -m mcp_agent.api` 启动，默认 `127.0.0.1:8018`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | `{"ok": true, "planner": "llm", "transport": "stdio"}`；`planner` 取 `llm` / `offline`，`transport` 取 `inproc` / `stdio` / `http` |
+| GET | `/api/tools` | 9 个工具的名称、描述、读写类型与参数表 |
+| POST | `/api/chat` | `text/event-stream`，一次对话的完整事件流 |
+| POST | `/api/approve` | `{session_id, call_id, approved, note}`，恢复挂起的写操作 |
+| POST | `/api/reset` | 清空会话与历史 |
+
+`/api/chat` 的 SSE 一共 7 种事件：
+
+| 事件 | 载荷 | 用途 |
+|---|---|---|
+| `status` | `text` | 「正在思考…」这类进度提示 |
+| `plan` | `text` | 本轮打算做什么、要调哪几个工具 |
+| `tool_call` | `id` `name` `args` | 工具开始执行 |
+| `tool_result` | `id` `ok` `summary` `data` `elapsed_ms` | 工具结果，失败也走这里 |
+| `approval_required` | `id` `name` `args` `preview` | 写操作等待人确认 |
+| `final` | `text` | 最终回答 |
+| `error` | `message` | 降级、超时或未捕获异常 |
+
+一次真实输出（请假链路，节选）：
+
+```
+data: {"type":"plan","text":"先查员工档案，再看年假余额，最后提交请假申请（写操作需你确认）"}
+data: {"type":"tool_call","id":"c1","name":"get_employee","args":{"keyword":"E1001"}}
+data: {"type":"tool_result","id":"c1","ok":true,"summary":"张三是销售部员工，工号 E1001，P6 高级销售经理"}
+data: {"type":"approval_required","id":"c3","name":"submit_request","preview":"将提交：张三（E1001） 年假申请（2026-12-30 至 2026-12-30，共 1 天）；年假余额 5 → 4 天"}
+```
+
+事件流里没有「模型思考过程」这种东西：`plan` 是 planner 明说的计划，`tool_call` 是真实发生的调用，前端时间线能画成一串可核对的节点，而不是一段无法验证的推理文本。
+
+## 3.6 已知限制
+
+1. **MCP Python SDK 版本漂移快**。2.x 已把 `FastMCP` 改名为 `MCPServer`，API 不兼容，所以 `requirements-mcp.txt` 锁 `mcp[cli]==1.30.0`；换版本可能要改 `mcp_server.py` 的 import。
+2. **离线 planner 是关键词规则**，覆盖 10 类意图，超出范围的问法给的是兜底话术（制度与 FAQ 各取一条）而不是真的推理；日期只认「明天 / 下周三 / 12月30日」这几种写法，其余落到默认值。
+3. **会话记忆在内存里**。`SessionStore` 是进程内字典，服务重启即失效，多 worker 之间也不共享，没有做持久化。
+4. **前端 SSE 断线不自动重连**。网络抖动后需要刷新页面，会话历史一起丢。
+5. **业务数据是种子数据**。8 个员工、5 条历史申请、12 条差旅标准，用来验证链路，不代表真实 HR 系统规模。
+6. **工具执行没有权限校验**。任何会话都能查任何员工、提交任何人的申请——真实系统要接 SSO 与数据权限。
+7. **`stdio` 传输有冷启动成本**。首次建连要拉起 `python -m mcp_agent.mcp_server` 子进程并完成 SDK 握手，约 6 秒（建连超时设到 40 秒），这段时间的请求全部在等；连接建好后复用，稳态耗时回到十几毫秒。默认 `inproc` 不付这笔钱。
+8. **`http` 传输要求 8019 上的 server 已经在跑**。忘了起不会报错，只会静默降级成 `inproc`，前端除了一条 `status` 提示之外没有别的信号——排查时先看 `/api/health` 的 `transport` 是不是你以为的那个。
+
+---
+
+# 四、目录结构
 
 ```
 CompanyPolicyRAG/
@@ -318,17 +481,29 @@ CompanyPolicyRAG/
 │   ├── streamlit_app.py         # Streamlit 交互演示（零外部依赖）
 │   └── web/                     # 可选前端：React 18 + antd 5 + Vite + TS
 │
+├── mcp_agent/                   # 系统三：MCP 工具调度 Agent（7 个模块 + React 控制台）
+│   ├── planner.py               # 双 planner：function calling 循环 / 离线规则 + 审批挂起
+│   ├── tools.py                 # 9 个工具实现 + TOOL_SPECS（描述的唯一来源）
+│   ├── store.py                 # SQLite 数据层：员工 / 余额 / 申请单 / 差旅标准 / 条款 / FAQ
+│   ├── mcp_server.py            # FastMCP 服务：9 tools + 4 resources，stdio / streamable-http
+│   ├── mcp_client.py            # MCP 客户端：ClientSession 长期会话，stdio / http，失败降级 inproc
+│   ├── api.py                   # FastAPI + SSE 网关：4 个接口 + 15s 心跳
+│   ├── config.py                # 端口、数据路径、密钥、传输方式、工具轮次与超时
+│   ├── requirements-mcp.txt     # 只有 4 个依赖，锁 mcp[cli]==1.30.0
+│   ├── data/hr.db               # 种子库：8 名员工、5 条申请单、12 条差旅标准
+│   └── web/                     # React 18 + antd 5 + Vite 控制台（:5174，含 mock 回放）
+│
 ├── company_policy_rag_flow.mmd  # 系统一（问答）链路图
 └── company_policy_rag_flow.png
 ```
 
 ---
 
-# 四、快速开始
+# 五、快速开始
 
-两套系统的依赖完全不同，可以分别运行。
+三套系统的依赖完全不同，可以分别运行。
 
-## 4.1 系统一：问答（需要中间件）
+## 5.1 系统一：问答（需要中间件）
 
 | 组件 | 端口 | 用途 |
 |---|---|---|
@@ -354,7 +529,7 @@ uvicorn rag_api:app --host 0.0.0.0 --port 8000
 
 入库时目录名会映射成 Milvus 的 `source` 标签（`handbook_data` → `handbook`），与 `config.ini` 里的 `valid_sources` 和审核层的 `source_filter` 对齐。
 
-## 4.2 系统二：审核（可零依赖）
+## 5.2 系统二：审核（可零依赖）
 
 **命令行**
 
@@ -391,20 +566,55 @@ uvicorn audit_agent.webapp:app --port 8017
 | POST | `/api/resume` | 提交人工复核意见，恢复挂起的图 |
 | POST | `/api/resume/stream` | 复核恢复的 SSE 版本 |
 
-## 4.3 环境变量
+## 5.3 环境变量
 
 | 变量 | 作用 | 缺省 |
 |---|---|---|
-| `DEEPSEEK_API_KEY` | 问答与审核共用的 LLM 密钥 | 必填（审核可关） |
+| `DEEPSEEK_API_KEY` | 问答与审核共用的 LLM 密钥，同时决定 mcp_agent 的 planner 模式 | 必填（审核可关，mcp_agent 缺省降级离线） |
 | `AUDIT_LLM` | 设为 `1` 启用审核侧的 LLM 抽取与判定 | 关闭，走纯正则 |
 | `AUDIT_VECTOR` | 设为 `1` 启用 Milvus 检索 | 关闭，走本地降级 |
 | `AUDIT_API_KEY` | 设置后审核接口需要 `X-API-Key` 头 | 不校验 |
+| `MCP_AGENT_PORT` | mcp_agent 网关端口 | `8018` |
+| `MCP_STREAMABLE_PORT` | MCP Server 的 streamable-http 端口 | `8019` |
+| `MCP_TRANSPORT` | 工具调用走哪条链路：`inproc` 直调 / `stdio` 子进程 / `http` 连 8019 | `inproc` |
 
 `AUDIT_LLM=0` + `AUDIT_VECTOR=0` 是**零外部依赖模式**，只需要 Python 环境就能跑完整个审核链路。
 
+## 5.4 系统三：MCP 调度（可零依赖）
+
+**后端**
+
+```bash
+pip install -r mcp_agent/requirements-mcp.txt     # 只有 mcp / fastapi / uvicorn / httpx
+python -m mcp_agent.api                            # http://127.0.0.1:8018
+```
+
+首次启动会在 `mcp_agent/data/hr.db` 建表并写入种子数据。不配 `DEEPSEEK_API_KEY` 走离线规则 planner；把 key 写进环境变量或 `mcp_agent/.env` 就切到 function calling，当前模式看 `/api/health` 的 `planner` 字段。
+
+**前端**
+
+```bash
+cd mcp_agent/web
+npm install
+npm run dev                                        # http://127.0.0.1:5174
+```
+
+Vite 把 `/api` 代理到 `127.0.0.1:8018`，端口 `strictPort` 写死。前端启动先探 `/api/health`，探不到就进 mock 模式用内置脚本回放同一串事件，没有后端也能看界面。
+
+**MCP Server**
+
+```bash
+python -m mcp_agent.mcp_server                              # stdio，给本地 MCP 客户端
+python -m mcp_agent.mcp_server --transport streamable-http  # http://127.0.0.1:8019/mcp
+```
+
+挂到任意 MCP 客户端后可以直接调这 9 个工具、读 4 个制度 resource。传输层是 stdio 还是 streamable-http 不影响实现，两者都落在同一份 `tools.call_tool` 上。
+
+网关默认走 `inproc` 直调，要让 Agent 侧也走真实 MCP 协议，给启动命令加环境变量：`MCP_TRANSPORT=stdio python -m mcp_agent.api`（网关自己拉起子进程），或按上面第二条命令先把 server 起在 `8019`，再用 `MCP_TRANSPORT=http python -m mcp_agent.api`。两条都会复用同一条会话；连不上时自动退回 `inproc`，前端时间线里插一条 `status` 说明原因。
+
 ---
 
-# 五、效果
+# 六、效果
 
 **系统一（问答）**
 
@@ -420,11 +630,11 @@ uvicorn audit_agent.webapp:app --port 8017
 
 ---
 
-# 六、已知限制
+# 七、已知限制
 
 诚实列出来，避免踩坑。
 
-## 6.1 问答层
+## 7.1 问答层
 
 1. **`config.py` 有一处键名拼写错误**（`daskscope_base_url`），导致 base_url 从配置读取失败，目前靠 `llm_provider.py` 的默认值兜住。
 2. **`device` 直接读配置里的 `cuda`，没有 `torch.cuda.is_available()` 兜底**，换到无 GPU 机器会直接崩，需手动改 `config.ini`。
@@ -435,7 +645,7 @@ uvicorn audit_agent.webapp:app --port 8017
 7. `rag_qa/core/vector_store_async.py` 是未完成的试验代码，当前无引用；注释写 2s 超时、代码默认 `timeout=60`。
 8. 根目录残留 `main_bak.py` / `rag_api_bak.py`；`static/` 下有两版页面，`index5.html` 未被引用。
 
-## 6.2 审核层
+## 7.2 审核层
 
 1. **解析置信度目前只做展示**。`parse_confidence` 会算、会写进报告和各处 UI，但没有接进路由与裁决——「置信度不足不自动通过」这条策略尚未实现，当前靠必填字段缺失来挡。
 2. **离线正则的字段别名不全**。`days` / `per_person_amount` / `guest_level` / `has_invoice` 等字段在 `AUDIT_LLM=0` 时抽不出来，导致伙食补贴、加班打车两条规则在离线模式恒不触发。
@@ -449,7 +659,7 @@ uvicorn audit_agent.webapp:app --port 8017
 
 ---
 
-# 七、后续计划
+# 八、后续计划
 
 **问答层**
 
@@ -470,6 +680,6 @@ uvicorn audit_agent.webapp:app --port 8017
 
 ---
 
-# 八、技术栈
+# 九、技术栈
 
-`Python 3.10` · `FastAPI` · `WebSocket` · `SSE` · `LangChain` · `LangGraph` · `Milvus` · `BGE-M3` · `BGE-Reranker` · `BERT` · `PyTorch` · `DeepSeek` · `jieba` · `BM25` · `MySQL` · `Redis` · `React 18` · `Ant Design 5` · `Vite` · `Docker` · `RAGAS`
+`Python 3.10` · `FastAPI` · `WebSocket` · `SSE` · `LangChain` · `LangGraph` · `MCP Python SDK` · `Function Calling` · `Milvus` · `BGE-M3` · `BGE-Reranker` · `BERT` · `PyTorch` · `DeepSeek` · `jieba` · `BM25` · `MySQL` · `Redis` · `SQLite` · `React 18` · `Ant Design 5` · `Vite` · `Docker` · `RAGAS`
