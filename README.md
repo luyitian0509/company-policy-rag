@@ -14,7 +14,7 @@
 
 ## 演示视频
 
-[▶ 63 秒走查：从一张报销单到一份审核报告](docs/demo_policy_audit.mp4)
+[▶ 69 秒走查：从一张报销单到一份审核报告](docs/demo_policy_audit.mp4)
 
 覆盖完整链路：场景选择 → 7 个节点依次执行 → 风险分裁决 → 人工复核中断与恢复 → 结构化报告。
 无需 Milvus、无需大模型即可复现（`AUDIT_LLM=0` `AUDIT_VECTOR=0` 的零依赖模式）。
