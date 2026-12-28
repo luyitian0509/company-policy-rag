@@ -1,4 +1,5 @@
-redis==8.0.0
+# redis-py 5+ 建连时会发 HELLO 握手，Redis 3.x 服务端（Windows 常见版本）不识别，故锁 4.x
+redis==4.6.0
 PyMySQL==1.2.0
 pymilvus==2.6.15
 langchain-ollama==1.1.0
