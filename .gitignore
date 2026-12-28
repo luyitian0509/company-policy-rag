@@ -18,6 +18,9 @@ _*.log
 # ---- 模型权重（10 GB，绝不能进仓库，从 HuggingFace 自行下载）----
 rag_qa/models/
 
+# ---- 向量库本地文件（milvus-lite 运行时生成，重跑入库即可重建）----
+rag_qa/data/milvus_lite.db/
+
 # ---- 前端构建与依赖 ----
 audit_agent/web/node_modules/
 audit_agent/web/dist/
