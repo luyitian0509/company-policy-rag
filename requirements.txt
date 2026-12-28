@@ -2,6 +2,9 @@
 redis==4.6.0
 PyMySQL==1.2.0
 pymilvus==2.6.15
+# langgraph 1.x 要求 langchain-core>=1.0，与下面的 0.2.x 生态冲突，锁 0.2.x
+langgraph==0.2.60
+langchain-core==0.2.43
 langchain-ollama==1.1.0
 langchain-huggingface==1.2.2
 langchain-community==0.3.31
