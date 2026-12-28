@@ -41,6 +41,10 @@ class Config:
         # Milvus配置
         self.MILVUS_HOST = self.config.get('milvus', 'host', fallback='127.0.0.1')
         self.MILVUS_PORT = self.config.getint('milvus', 'port', fallback=19530)
+        # 本地 milvus-lite 文件库路径；留空则连接 host:port 上的 Milvus 服务
+        # 注意不要命名为 MILVUS_URI：那是 pymilvus 自己的环境变量，会被 orm 层解析
+        self.MILVUS_LITE_PATH = (os.getenv('MILVUS_LITE_PATH')
+                                 or self.config.get('milvus', 'lite_path', fallback='')).strip()
         self.MILVUS_DATABASE = self.config.get('milvus', 'database_name', fallback='default')
         self.MILVUS_COLLECTION = self.config.get('milvus', 'collection_name', fallback='test')
 

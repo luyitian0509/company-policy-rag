@@ -556,6 +556,8 @@ uvicorn rag_api:app --host 0.0.0.0 --port 8000
 
 入库时目录名会映射成 Milvus 的 `source` 标签（`handbook_data` → `handbook`），与 `config.ini` 里的 `valid_sources` 和审核层的 `source_filter` 对齐。
 
+没有 Docker / Milvus 服务时，可以用 milvus-lite 跑同一套链路：把 `config.ini` 的 `[milvus] lite_path` 填成本地路径（如 `rag_qa/data/milvus_lite.db`，或设环境变量 `MILVUS_LITE_PATH`），代码会自动改用本地文件库——集合字段不变，只是稠密索引从 `IVF_FLAT` 降级为 `FLAT`、向量类型固定 `FLOAT_VECTOR`（lite 不支持 `FLOAT16_VECTOR`），数据落在单个目录里。同一份 `main.py --data` 入库、同一个 `rag_api` 服务，两种后端都能跑。
+
 ## 5.2 系统二：审核（可零依赖）
 
 **命令行**

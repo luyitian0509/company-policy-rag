@@ -75,12 +75,19 @@ class VectorStore:
           6. 创建或加载向量集合
         """
 
-        # 步骤1：创建 Milvus 客户端，通过 HTTP URI 连接 Milvus 服务
-        # uri 格式为 'http://host:port'，db_name 指定要操作的数据库
-        self.client = MilvusClient(
-            uri=f'http://{host}:{port}',
-            db_name=database
-        )
+        # 步骤1：创建 Milvus 客户端
+        # 配了 milvus.uri（本地 .db 文件）时走 milvus-lite，无需 Docker；
+        # 否则连接 http://host:port 上的 Milvus 服务，并指定 db_name
+        self.is_lite = bool(Config.MILVUS_LITE_PATH)
+        if self.is_lite:
+            logger.info(f'使用 milvus-lite 本地文件库: {Config.MILVUS_LITE_PATH}')
+            self.client = MilvusClient(uri=Config.MILVUS_LITE_PATH)
+        else:
+            # uri 格式为 'http://host:port'，db_name 指定要操作的数据库
+            self.client = MilvusClient(
+                uri=f'http://{host}:{port}',
+                db_name=database
+            )
         # 保存当前操作的集合名称，后续所有 CRUD 操作都基于此名称
         self.collection_name = collection  # milvus集合名称
 
@@ -254,7 +261,11 @@ class VectorStore:
             #   GPU → FLOAT16_VECTOR（半精度，省显存、加速）
             #   CPU → FLOAT_VECTOR（单精度，兼容性好）
             # dim 必须与 BGE-M3 模型的稠密向量输出维度一致（如 1024）
-            dense_type = DataType.FLOAT16_VECTOR if self.device == 'cuda' else DataType.FLOAT_VECTOR
+            # milvus-lite 不支持 FLOAT16_VECTOR，本地文件库统一用 FLOAT_VECTOR
+            if self.is_lite:
+                dense_type = DataType.FLOAT_VECTOR
+            else:
+                dense_type = DataType.FLOAT16_VECTOR if self.device == 'cuda' else DataType.FLOAT_VECTOR
             schema.add_field(
                 field_name='dense_vector',
                 datatype=dense_type,
@@ -312,13 +323,22 @@ class VectorStore:
             # nlist=128：划分为 128 个簇，适合中小规模数据（<100万条）
             # metric_type='IP'：使用内积（Inner Product）作为相似度度量
             #   IP 等价于归一化向量的余弦相似度，适合语义检索
-            index_params.add_index(
-                field_name='dense_vector',  # 稠密向量字段
-                index_name='dense_index',  # 索引名称
-                index_type='IVF_FLAT',  # 索引类型：倒排文件+暴力搜索
-                params={'nlist': 128},  # 聚类中心数量
-                metric_type='IP'  # 内积度量
-            )
+            # milvus-lite 不支持 IVF_FLAT，改用 FLAT 精确检索；服务端 Milvus 仍用 IVF_FLAT
+            if self.is_lite:
+                index_params.add_index(
+                    field_name='dense_vector',
+                    index_name='dense_index',
+                    index_type='FLAT',
+                    metric_type='IP'
+                )
+            else:
+                index_params.add_index(
+                    field_name='dense_vector',  # 稠密向量字段
+                    index_name='dense_index',  # 索引名称
+                    index_type='IVF_FLAT',  # 索引类型：倒排文件+暴力搜索
+                    params={'nlist': 128},  # 聚类中心数量
+                    metric_type='IP'  # 内积度量
+                )
 
             # --- 稀疏向量索引：SPARSE_INVERTED_INDEX ---
             # 倒排索引：对非零元素建立 token_id → doc_id 的映射
