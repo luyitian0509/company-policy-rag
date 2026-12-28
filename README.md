@@ -388,15 +388,15 @@ prompt 里写「提交前请确认」只能降低概率，挡不住必然发生�
 
 但 MCP 的价值不在「这条链路少走了几步」——它在于让外部客户端复用同一批工具：Claude Desktop 或别的 Agent 挂上 `mcp_server.py`，就能查制度、查余额、提交单据，不用再写一遍 HTTP 适配。所以两条路共用 `tools.TOOL_SPECS` 和 `tools.call_tool`：`mcp_server.py` 是薄封装，`mcp_client.py` 把 `CallToolResult` 转回 `{ok, summary, data}`，上层 planner 完全不区分结果是从哪条链路回来的。
 
-代价是实测出来的（单次工具执行，不含 LLM 推理）：
+代价是量过的（本机回环、单次工具执行、不含 LLM 推理；下面是多次调用的量级，不是严格基准测试）：
 
 | 传输 | 单次耗时 | 说明 |
 |---|---|---|
-| `inproc` | 17–19 ms | 直调，无编解码 |
-| `stdio` | 12–26 ms | 首次建连约 6 s，之后复用 |
-| `http` | 79 ms | 多一跳本机 HTTP |
+| `inproc` | 十几毫秒 | 直调，无编解码 |
+| `stdio` | 十几到二十几毫秒 | 首次建连约 6 s，之后复用 |
+| `http` | 约 80 毫秒 | 多一跳本机 HTTP |
 
-`stdio` 的稳态耗时和 `inproc` 差不多，说明瓶颈不在协议本身；多花的是一次进程拉起和一层 JSON 编解码。默认 `inproc`、需要验证协议时才切 `stdio` / `http`，就是这个取舍的具体形状。
+三者同一量级，`stdio` 的稳态耗时和 `inproc` 接近，说明瓶颈不在协议本身；多花的是一次进程拉起和一层 JSON 编解码。默认 `inproc`、需要验证协议时才切 `stdio` / `http`，就是这个取舍的具体形状。
 
 ### 用 SQLite 而不是复用 MySQL / Milvus
 
@@ -491,7 +491,7 @@ CompanyPolicyRAG/
 │   │   └── policy_eval/         #   制度数据评测集、分数、可复现脚本
 │   └── data/company_docs/       # 4 份制度 Markdown
 │
-├── audit_agent/                 # 系统二：审核平台（9 个模块，约 2200 行）
+├── audit_agent/                 # 系统二：审核平台（10 个模块，约 2600 行）
 │   ├── graph.py                 # StateGraph 组装：7 节点 + Send 扇出 + 条件边
 │   ├── state.py                 # AuditState：20 个字段，3 个用 operator.add 归约
 │   ├── rules.py                 # 规则引擎：19 条规则 + 3 份 SceneSpec + 风险裁决
@@ -503,7 +503,7 @@ CompanyPolicyRAG/
 │   ├── streamlit_app.py         # Streamlit 交互演示（零外部依赖）
 │   └── web/                     # 可选前端：React 18 + antd 5 + Vite + TS
 │
-├── mcp_agent/                   # 系统三：MCP 工具调度 Agent（7 个模块 + React 控制台）
+├── mcp_agent/                   # 系统三：MCP 工具调度 Agent（8 个模块 + React 控制台）
 │   ├── planner.py               # 双 planner：function calling 循环 / 离线规则 + 审批挂起
 │   ├── tools.py                 # 9 个工具实现 + TOOL_SPECS（描述的唯一来源）
 │   ├── store.py                 # SQLite 数据层：员工 / 余额 / 申请单 / 差旅标准 / 条款 / FAQ
@@ -529,7 +529,7 @@ CompanyPolicyRAG/
 
 | 组件 | 端口 | 用途 |
 |---|---|---|
-| Milvus | 19530 | 稠密 + 稀疏双索引（`itcast_sy5` / `policy_rag`） |
+| Milvus | 19530 | 稠密 + 稀疏双索引（`policy_rag_db` / `policy_rag`） |
 | MySQL | 3306 | FAQ 库（`company_policy` / `policy_faq`）+ 会话记录 |
 | Redis | 6379 | 问答缓存，TTL 180s |
 
@@ -543,6 +543,11 @@ pip install -r requirements.txt
 #   bert-company-query-classifier  微调后的分类器
 
 export DEEPSEEK_API_KEY=sk-xxx
+export MYSQL_PASSWORD=xxxxxx   # MySQL / Redis 口令走环境变量，config.ini 不存明文
+export REDIS_PASSWORD=xxxxxx
+
+# Milvus 里先建库（collection 由入库脚本自动建）
+python -c "from pymilvus import connections, utility; connections.connect(host='127.0.0.1', port='19530'); utility.create_database('policy_rag_db')"
 
 python main.py --data --dir rag_qa/data/company_docs   # 离线入库
 uvicorn rag_api:app --host 0.0.0.0 --port 8000
@@ -640,7 +645,7 @@ python -m mcp_agent.mcp_server --transport streamable-http  # http://127.0.0.1:8
 
 **系统一（问答）**
 
-- 三级分流跑通：FAQ 命中 3–40 ms（Redis 约 3 ms，BM25 + MySQL 回查约 38 ms），完整 RAG 链路秒级，逐 token 流式输出降低首字等待
+- 三级分流跑通：FAQ 命中走 Redis 缓存与 BM25 回查，毫秒级返回；完整 RAG 链路秒级，逐 token 流式输出降低首字等待
 - 覆盖 4 份制度文档与 65 条 FAQ，支持多轮对话与制度范围过滤
 - RAGAS 离线评估（30 条自建集，指标与答案均在 `rag_qa/rag_assessment/policy_eval/`）：
 
@@ -657,7 +662,7 @@ python -m mcp_agent.mcp_server --transport streamable-http  # http://127.0.0.1:8
 
 **系统二（审核）**
 
-- 3 类场景、19 条规则、6 个判定维度全部跑通，费用报销实现 4 维并行判定
+- 3 类场景、19 条规则跑通，费用报销实现 4 维并行判定；其中 17 条在离线字段下常态命中，伙食补贴与加班打车 2 条需 LLM 抽到对应字段才触发（见 7.2 第 2 条）
 - 每条违规可回溯到「规则编号 + 制度条款 + 原始字段证据」
 - 零外部依赖模式下 2 条用例端到端约 4.75s
 - 新场景接入成本 = 写一份 `SceneSpec` + 若干 `Rule`，图结构不动

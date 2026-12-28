@@ -22,18 +22,18 @@ class Config:
         self.LOG_CONSOLE_LEVEL = self.config.getint('log', 'log_console_level', fallback=10)
         self.LOG_FILE_LEVEL = self.config.getint('log', 'log_file_level')
 
-        # Mysql配置
+        # Mysql配置（密码优先取环境变量，避免把口令写进仓库）
         self.MYSQL_HOST = self.config.get('mysql', 'host')
         self.MYSQL_PORT = self.config.getint('mysql', 'port')
         self.MYSQL_USER = self.config.get('mysql', 'user')
-        self.MYSQL_PASSWORD = self.config.get('mysql', 'password')
+        self.MYSQL_PASSWORD = os.getenv('MYSQL_PASSWORD') or self.config.get('mysql', 'password', fallback='')
         self.MYSQL_DB = self.config.get('mysql', 'database')
         self.MYSQL_TABLE = self.config.get('mysql', 'table')
 
         # Redis配置
         self.REDIS_HOST = self.config.get('redis', 'host')
         self.REDIS_PORT = self.config.getint('redis', 'port')
-        self.REDIS_PASSWORD = self.config.get('redis', 'password')
+        self.REDIS_PASSWORD = os.getenv('REDIS_PASSWORD') or self.config.get('redis', 'password', fallback='')
         self.REDIS_DB = self.config.getint('redis', 'db')
         self.REDIS_TTL = self.config.getint('redis', 'ttl')
 

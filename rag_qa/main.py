@@ -298,8 +298,8 @@ if __name__ == '__main__':
     '''
 
     # 【方式一】数据处理模式（硬编码调用）
-    # 前置条件：Milvus 数据库必须已启动，且目标 database（如 "itcast"）已提前创建
-    # 配置文件中 database_name = itcast
+    # 前置条件：Milvus 数据库必须已启动，且目标 database（如 "policy_rag_db"）已提前创建
+    # 配置文件中 database_name = policy_rag_db
     # print('➡️ 企业制度问答 数据处理模式：')
     # main(query_mode=False)
 

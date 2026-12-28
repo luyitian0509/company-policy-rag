@@ -379,7 +379,7 @@ def cmd_run():
 if __name__ == '__main__':
     '''数据处理模式（已注释，需要时取消注释）'''
     # 前置条件：Milvus 服务必须已启动，且数据库中已创建对应 collection
-    # 库名配置：database_name = itcast（在 Config 或 .env 中设置）
+    # 库名配置：database_name = policy_rag_db（在 Config 或 .env 中设置）
     # print('➡️ 企业制度问答 数据处理模式：')
     # main(query_mode=False)
 
