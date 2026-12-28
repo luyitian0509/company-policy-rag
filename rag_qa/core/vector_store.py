@@ -12,6 +12,7 @@
 
 # 导入 sys 和 torch：sys 用于路径操作，torch 用于检测设备（CPU/GPU）
 import sys, torch
+import numpy as np
 # 导入 hashlib 模块，用于生成唯一 ID 的哈希值（MD5 32位十六进制字符串）
 import hashlib
 # 导入 Milvus 相关类：
@@ -465,7 +466,9 @@ class VectorStore:
             data = {
                 "id": text_hash,  # 主键：MD5哈希
                 "text": doc.page_content,  # 子块原文
-                "dense_vector": embeddings['dense'][i],  # 稠密向量（语义）
+                # lite 模式的字段是 FLOAT_VECTOR，GPU 下模型输出 fp16，需统一成 float32
+                "dense_vector": (np.asarray(embeddings['dense'][i], dtype=np.float32)
+                                 if self.is_lite else embeddings['dense'][i]),  # 稠密向量（语义）
                 "sparse_vector": sparse_vector,  # 稀疏向量（关键词）
                 "parent_id": doc.metadata['parent_id'],  # 父文档ID
                 "parent_content": doc.metadata['parent_content'],  # 父文档全文
@@ -553,6 +556,9 @@ class VectorStore:
         # 提取稠密查询向量（一个 float 列表，长度=dense_dim）
         # 用于语义相似度检索：query 和 doc 的向量点积越大 → 语义越接近
         dense_query_vector = query_embedding['dense'][0]
+        if self.is_lite:
+            # 同上：lite 下查询向量也必须是 float32
+            dense_query_vector = np.asarray(dense_query_vector, dtype=np.float32)
         # print("稠密查询向量--->\n", dense_query_vector)
 
         # 提取稀疏查询向量，转换为 Milvus 要求的字典格式 {token_id: weight}
